@@ -1,5 +1,6 @@
 import { AccessToken, WebhookReceiver } from 'livekit-server-sdk'
 import { authenticate } from '../plugins/auth.js'
+import { getMatrixClient } from '../lib/matrix/client.js'
 
 /**
  * Estrutura em memória para estado de salas de voz e sinalização WebRTC.
@@ -97,17 +98,17 @@ function pruneAllStaleParticipants() {
   const affectedChannels = new Set()
 
   for (const [channelId, channel] of channelVoiceState.entries()) {
+    let lastPrunedUserId = null
     for (const [userId, participant] of channel.entries()) {
       if (now - participant.lastHeartbeat > HEARTBEAT_TIMEOUT_MS) {
         if (participant.guildId) affectedGuilds.add(participant.guildId)
         affectedChannels.add(channelId)
         channel.delete(userId)
+        lastPrunedUserId = userId
         broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
       }
     }
-    if (channel.size === 0) {
-      channelVoiceState.delete(channelId)
-    }
+    if (channel.size === 0) { void cleanupTempChannelIfEmpty(channelId, lastPrunedUserId) }
   }
 
   for (const chId of affectedChannels) {
@@ -198,9 +199,7 @@ function removeUserFromAllChannels(userId) {
       const p = channel.get(userId)
       if (p?.guildId) affectedGuilds.add(p.guildId)
       channel.delete(userId)
-      if (channel.size === 0) {
-        channelVoiceState.delete(channelId)
-      } else {
+      if (channel.size === 0) { void cleanupTempChannelIfEmpty(channelId, userId) } else {
         const remaining = Array.from(channel.values()).map((p) => ({
           userId: p.userId,
           username: p.username,
@@ -219,6 +218,27 @@ function removeUserFromAllChannels(userId) {
   for (const gId of affectedGuilds) {
     broadcastGuildVoiceState(gId)
   }
+}
+
+
+/**
+ * Limpa canais temporários (temp-voice-*) quando ficam vazios.
+ * Remove do estado em memória e deleta a sala no Matrix homeserver.
+ */
+async function cleanupTempChannelIfEmpty(channelId, lastUserId) {
+  if (!channelId || !channelId.startsWith('temp-voice-')) return
+  const channel = channelVoiceState.get(channelId)
+  if (channel && channel.size > 0) return
+
+  // Canal temporário vazio: remove da memória e deleta no servidor
+  channelVoiceState.delete(channelId)
+  if (!lastUserId) return
+  try {
+    const matrixClient = getMatrixClient(lastUserId, undefined, undefined)
+    if (matrixClient && typeof matrixClient.leave === 'function') {
+      await matrixClient.leave(channelId).catch(() => {})
+    }
+  } catch {}
 }
 
 export function registerVoiceRoutes(app) {
@@ -390,9 +410,7 @@ export function registerVoiceRoutes(app) {
           const p = channel.get(userId)
           if (p?.guildId) targetGuildId = p.guildId
           channel.delete(userId)
-          if (channel.size === 0) {
-            channelVoiceState.delete(channelId)
-          } else {
+          if (channel.size === 0) { void cleanupTempChannelIfEmpty(channelId, userId) } else {
             const remaining = Array.from(channel.values()).map((p) => ({
               userId: p.userId,
               username: p.username,
@@ -694,9 +712,7 @@ export function registerVoiceRoutes(app) {
     if (sourceParticipants) {
       sourceParticipants.delete(targetUserId)
       broadcastChannelEvent(sourceChannelId, 'user-left', { userId: targetUserId })
-      if (sourceParticipants.size === 0) {
-        channelVoiceState.delete(sourceChannelId)
-      }
+      if (sourceParticipants.size === 0) { void cleanupTempChannelIfEmpty(sourceChannelId, targetUserId) }
     }
 
     // Add to target
@@ -814,7 +830,7 @@ export function registerVoiceRoutes(app) {
           if (ch && ch.has(userId)) {
             const p = ch.get(userId)
             ch.delete(userId)
-            if (ch.size === 0) channelVoiceState.delete(channelId)
+            if (ch.size === 0) void cleanupTempChannelIfEmpty(channelId, userId)
             broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
             if (p?.guildId) broadcastGuildVoiceState(p.guildId)
           }

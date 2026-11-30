@@ -176,6 +176,25 @@ export const guildProfileService = {
       },
     })
 
+
+    // 3.5. Create default @everyone role with basic permissions
+    try {
+      await prisma.guildRole.upsert({
+        where: { id: `${spaceId}-everyone` },
+        update: {},
+        create: {
+          id: `${spaceId}-everyone`,
+          guildId: spaceId,
+          name: '@everyone',
+          color: '#94a3b8',
+          position: 0,
+          isHoisted: false,
+          permissions: ['SEND_MESSAGES', 'CONNECT_VOICE', 'ADD_REACTIONS', 'ATTACH_FILES'],
+        },
+      })
+    } catch (err) {
+      console.warn('[guildProfileService] Could not create @everyone role:', err.message)
+    }
     // 4. Save default channel in ChannelProfile
     try {
       await prisma.channelProfile.create({
@@ -278,6 +297,72 @@ export const guildProfileService = {
     } catch {
       return false
     }
+  },
+
+  /**
+   * Check if a user has permission to manage roles in a guild.
+   * Allowed if user is the guild creator or has ADMINISTRATOR, MANAGE_GUILD, or MANAGE_ROLES role.
+   * @param {string} guildId
+   * @param {string} userId
+   * @returns {Promise<boolean>}
+   */
+  async canUserManageRoles(guildId, userId) {
+    if (!guildId || !userId) return false
+    const guild = await prisma.guildProfile.findUnique({
+      where: { guildId },
+      select: { createdBy: true },
+    })
+    if (!guild) return false
+    if (guild.createdBy && isSameUser(guild.createdBy, userId)) {
+      return true
+    }
+    try {
+      const memberRoles = await prisma.guildMemberRole.findMany({
+        where: { guildId, userId },
+        include: { role: true },
+      })
+      return memberRoles.some((mr) => {
+        const perms = Array.isArray(mr.role?.permissions) ? mr.role.permissions : []
+        return (
+          perms.includes('ADMINISTRATOR') ||
+          perms.includes('MANAGE_GUILD') ||
+          perms.includes('MANAGE_ROLES')
+        )
+      })
+    } catch {
+      return false
+    }
+  },
+
+  /**
+   * Check hierarchy: requester's highest role position must be strictly greater than the target role's position.
+   * Guild owner bypasses hierarchy check.
+   * @param {string} guildId
+   * @param {string} requesterUserId
+   * @param {string} targetRoleId
+   * @returns {Promise<boolean>}
+   */
+  async canAssignRoleByHierarchy(guildId, requesterUserId, targetRoleId) {
+    if (!guildId || !requesterUserId || !targetRoleId) return false
+    const guild = await prisma.guildProfile.findUnique({
+      where: { guildId },
+      select: { createdBy: true },
+    })
+    if (guild?.createdBy && isSameUser(guild.createdBy, requesterUserId)) {
+      return true
+    }
+    const targetRole = await prisma.guildRole.findUnique({
+      where: { id: targetRoleId },
+      select: { position: true },
+    })
+    if (!targetRole) return false
+    const requesterRoles = await prisma.guildMemberRole.findMany({
+      where: { guildId, userId: requesterUserId },
+      include: { role: { select: { position: true } } },
+    })
+    if (requesterRoles.length === 0) return false
+    const maxPosition = Math.max(...requesterRoles.map((mr) => mr.role?.position ?? 0))
+    return maxPosition > targetRole.position
   },
 
   /**

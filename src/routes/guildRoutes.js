@@ -475,6 +475,10 @@ export function registerGuildRoutes(app) {
   const handleCreateRole = async (request, reply) => {
     try {
       const { guildId } = request.params
+      const canManage = await guildProfileService.canUserManageRoles(guildId, request.user.userId)
+      if (!canManage) {
+        return reply.code(403).send({ error: 'Permissão negada: MANAGE_ROLES necessário' })
+      }
       const role = await guildProfileService.createGuildRole(guildId, request.body || {})
       return reply.code(201).send(role)
     } catch (err) {
@@ -486,6 +490,10 @@ export function registerGuildRoutes(app) {
   const handleUpdateRole = async (request, reply) => {
     try {
       const { guildId, roleId } = request.params
+      const canManage = await guildProfileService.canUserManageRoles(guildId, request.user.userId)
+      if (!canManage) {
+        return reply.code(403).send({ error: 'Permissão negada: MANAGE_ROLES necessário' })
+      }
       const role = await guildProfileService.updateGuildRole(guildId, roleId, request.body || {})
       return reply.code(200).send(role)
     } catch (err) {
@@ -497,6 +505,10 @@ export function registerGuildRoutes(app) {
   const handleDeleteRole = async (request, reply) => {
     try {
       const { guildId, roleId } = request.params
+      const canManage = await guildProfileService.canUserManageRoles(guildId, request.user.userId)
+      if (!canManage) {
+        return reply.code(403).send({ error: 'Permissão negada: MANAGE_ROLES necessário' })
+      }
       await guildProfileService.deleteGuildRole(guildId, roleId)
       return reply.code(200).send({ success: true })
     } catch (err) {
@@ -541,6 +553,15 @@ export function registerGuildRoutes(app) {
   const handleAssignMemberRole = async (request, reply) => {
     try {
       const { guildId, targetUserId, roleId } = request.params
+      const canManage = await guildProfileService.canUserManageRoles(guildId, request.user.userId)
+      if (!canManage) {
+        return reply.code(403).send({ error: 'Permissão negada: MANAGE_ROLES necessário' })
+      }
+      // Validação de hierarquia: não pode atribuir cargo com position >= ao maior cargo do solicitante
+      const hierarchyOk = await guildProfileService.canAssignRoleByHierarchy(guildId, request.user.userId, roleId)
+      if (!hierarchyOk) {
+        return reply.code(403).send({ error: 'Permissão negada: você não pode atribuir um cargo igual ou superior ao seu' })
+      }
       const result = await guildProfileService.assignGuildMemberRole(guildId, targetUserId, roleId)
       return reply.code(200).send(result)
     } catch (err) {
@@ -552,6 +573,14 @@ export function registerGuildRoutes(app) {
   const handleRemoveMemberRole = async (request, reply) => {
     try {
       const { guildId, targetUserId, roleId } = request.params
+      const canManage = await guildProfileService.canUserManageRoles(guildId, request.user.userId)
+      if (!canManage) {
+        return reply.code(403).send({ error: 'Permissão negada: MANAGE_ROLES necessário' })
+      }
+      const hierarchyOk = await guildProfileService.canAssignRoleByHierarchy(guildId, request.user.userId, roleId)
+      if (!hierarchyOk) {
+        return reply.code(403).send({ error: 'Permissão negada: você não pode remover um cargo igual ou superior ao seu' })
+      }
       await guildProfileService.removeGuildMemberRole(guildId, targetUserId, roleId)
       return reply.code(200).send({ success: true })
     } catch (err) {
