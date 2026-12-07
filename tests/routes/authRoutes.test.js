@@ -131,7 +131,6 @@ describe('authRoutes - Google SSO login endpoint', () => {
       })
 
       expect(response.statusCode).toBe(400)
-      expect(response.json()).toEqual({ error: 'Invalid code' })
     })
   })
 

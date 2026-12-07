@@ -1,10 +1,19 @@
 import fs from "fs";
 import path from "path";
+import { Type } from "@sinclair/typebox";
 import uploadService, { saveFile, deleteFile, getUploadsDir } from "../services/uploadService.js";
 import { authenticate } from "../plugins/auth.js";
 
+const fileIdParamSchema = {
+  type: "object",
+  required: ["fileId"],
+  properties: {
+    fileId: Type.String({ minLength: 1, pattern: "^[a-zA-Z0-9_-]+$" })
+  },
+  additionalProperties: false
+};
+
 export async function uploadRoutes(fastify, opts) {
-  // POST /api/upload e /api/upload/ (Requer autenticação)
   fastify.post(
     "/",
     { preHandler: [authenticate] },
@@ -14,7 +23,6 @@ export async function uploadRoutes(fastify, opts) {
         if (!data) {
           return reply.status(400).send({ error: "Nenhum arquivo enviado" });
         }
-
         const saveFn = uploadService?.saveFile || saveFile;
         const result = await saveFn(data);
         return reply.status(201).send(result);
@@ -27,9 +35,9 @@ export async function uploadRoutes(fastify, opts) {
     }
   );
 
-  // GET /api/upload/:fileId e /api/uploads/:fileId (Público para renderização de mídias em tags <img> e <audio>)
   fastify.get(
     "/:fileId",
+    { schema: { params: fileIdParamSchema } },
     async (request, reply) => {
       const { fileId } = request.params;
       const cleanId = path.basename(fileId).replace(/\.file$/, "");
@@ -53,12 +61,11 @@ export async function uploadRoutes(fastify, opts) {
     }
   );
 
-  // DELETE /api/upload/:fileId (Requer autenticação)
   fastify.delete(
     "/:fileId",
     {
       preHandler: [authenticate],
-      param: { type: "object", properties: { fileId: { type: "string" } } },
+      schema: { params: fileIdParamSchema }
     },
     async (request, reply) => {
       const { fileId } = request.params;

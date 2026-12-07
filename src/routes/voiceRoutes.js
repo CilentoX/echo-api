@@ -12,6 +12,8 @@ const channelVoiceState = new Map()
 const signalQueues = new Map()
 const channelSseClients = new Map()
 const guildSseClients = new Map()
+// Map<channelId, guildId> — preenchido no join/heartbeat para uso pelo webhook LiveKit
+const channelGuild = new Map()
 
 const HEARTBEAT_TIMEOUT_MS = 10000 // 10s sem heartbeat remove o participante (heartbeat cliente a cada 2s)
 
@@ -40,6 +42,12 @@ function broadcastChannelEvent(channelId, eventName, data, excludeUserId = null)
       clients.delete(userId)
     }
   }
+}
+
+function rememberChannelGuild(channelId, guildId) {
+  const normId = normalizeChannelId(channelId)
+  if (!normId) return
+  if (guildId) channelGuild.set(normId, normalizeChannelId(guildId))
 }
 
 /**
@@ -261,6 +269,8 @@ export function registerVoiceRoutes(app) {
       // Remove de outros canais anteriores
       removeUserFromAllChannels(userId)
 
+      rememberChannelGuild(channelId, guildId)
+
       if (!channelVoiceState.has(channelId)) {
         channelVoiceState.set(channelId, new Map())
       }
@@ -315,6 +325,8 @@ export function registerVoiceRoutes(app) {
       const channelId = normalizeChannelId(request.params.channelId)
       const userId = request.user.userId
       const { isSpeaking, isMuted, isDeafened, isScreenSharing, hasCamera, guildId, username, avatarUrl } = request.body || {}
+
+      rememberChannelGuild(channelId, guildId)
 
       pruneStaleParticipants(channelId)
 
@@ -825,6 +837,13 @@ export function registerVoiceRoutes(app) {
       const userId = event?.participant?.identity
 
       if (channelId && userId) {
+        if (event.event === 'participant_joined') {
+          // Presença real é mantida via heartbeat do cliente; o webhook apenas
+          // força um broadcast para sincronizar a sidebar imediatamente.
+          broadcastChannelEvent(channelId, 'livekit-participant-joined', { userId, channelId })
+          const gId = channelGuild.get(channelId)
+          if (gId) broadcastGuildVoiceState(gId)
+        }
         if (event.event === 'participant_left') {
           const ch = channelVoiceState.get(channelId)
           if (ch && ch.has(userId)) {

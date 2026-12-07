@@ -1,4 +1,5 @@
 import Fastify from 'fastify'
+import { Type } from '@sinclair/typebox'
 import {
   sendMessage,
   editMessage,
@@ -8,22 +9,37 @@ import {
 } from '../services/messageService.js'
 import { authenticate } from '../plugins/auth.js'
 
-/**
- * Registers message routes with the Fastify app.
- * Routes:
- *   GET  /api/rooms/:roomId/messages/older - Load older channel message history
- *   POST /api/rooms/:roomId/messages - Send a message (text, file, image, audio)
- *   PUT /api/rooms/:roomId/messages/:eventId - Edit a message (m.replace)
- *   DELETE /api/rooms/:roomId/messages/:eventId - Redact a message
- *   POST /api/rooms/:roomId/messages/:eventId/reactions - React to a message (m.reaction)
- * @param {import('fastify').FastifyInstance} app - The Fastify application instance
- * @returns {void}
- */
+const sendMessageBodySchema = {
+  type: 'object',
+  required: ['body'],
+  properties: {
+    body: Type.String({ minLength: 1 }),
+    msgtype: Type.Optional(Type.String()),
+    mediaId: Type.Optional(Type.String()),
+    replyToEventId: Type.Optional(Type.String())
+  },
+  additionalProperties: false
+}
+
+const editMessageBodySchema = {
+  type: 'object',
+  required: ['body'],
+  properties: {
+    body: Type.String({ minLength: 1 })
+  },
+  additionalProperties: false
+}
+
+const reactionBodySchema = {
+  type: 'object',
+  required: ['key'],
+  properties: {
+    key: Type.String({ minLength: 1 })
+  },
+  additionalProperties: false
+}
+
 export function registerMessageRoutes(app) {
-  /**
-   * GET /api/rooms/:roomId/messages/older
-   * Loads older messages from Matrix Synapse for a room.
-   */
   const handleOlderMessages = async (request, reply) => {
     const { roomId } = request.params
     const limit = parseInt(request.query?.limit, 10) || 20
@@ -52,32 +68,14 @@ export function registerMessageRoutes(app) {
   app.get('/api/rooms/:roomId/messages/older', { preHandler: authenticate }, handleOlderMessages)
   app.get('/rooms/:roomId/messages/older', { preHandler: authenticate }, handleOlderMessages)
 
-  /**
-   * POST /api/rooms/:roomId/messages
-   * Sends a message to a Matrix room.
-   * Expects authentication via request.user.accessToken.
-   * Body: { body, msgtype?, mediaId? }
-   *   - body: The message text/content
-   *   - msgtype: 'm.text', 'm.file', 'm.image', 'm.audio' (default: m.text)
-   *   - mediaId: Optional media ID for file/image/audio messages (resolved to mxcUri via chatMediaService)
-   *
-   * @param {object} request - Fastify request object
-   * @param {object} reply - Fastify reply object
-   * @returns {void}
-   */
   const handleSendMessage = async (request, reply) => {
     const { roomId } = request.params
-    const { body, msgtype, mediaId, replyToEventId } = request.body || {}
+    const { body, msgtype, mediaId, replyToEventId } = request.body
     const userId = request.user?.userId
     const accessToken = request.user?.accessToken
 
     if (!userId) {
       reply.code(401).send({ error: 'Unauthorized: no user ID' })
-      return
-    }
-
-    if (!body) {
-      reply.code(400).send({ error: 'Bad request: no body provided' })
       return
     }
 
@@ -97,31 +95,35 @@ export function registerMessageRoutes(app) {
     }
   }
 
-  app.post('/api/rooms/:roomId/messages', { preHandler: authenticate }, handleSendMessage)
-  app.post('/rooms/:roomId/messages', { preHandler: authenticate }, handleSendMessage)
+  app.post('/api/rooms/:roomId/messages', {
+    preHandler: authenticate,
+    schema: { body: sendMessageBodySchema },
+    errorHandler: (error, request, reply) => {
+      if (error.validation) {
+        return reply.code(400).send({ error: 'Bad request: no body provided' })
+      }
+      throw error
+    }
+  }, handleSendMessage)
+  app.post('/rooms/:roomId/messages', {
+    preHandler: authenticate,
+    schema: { body: sendMessageBodySchema },
+    errorHandler: (error, request, reply) => {
+      if (error.validation) {
+        return reply.code(400).send({ error: 'Bad request: no body provided' })
+      }
+      throw error
+    }
+  }, handleSendMessage)
 
-  /**
-   * PUT /api/rooms/:roomId/messages/:eventId
-   * Edits a message in a Matrix room (m.replace).
-   * Expects authentication via request.user.accessToken.
-   *
-   * @param {object} request - Fastify request object
-   * @param {object} reply - Fastify reply object
-   * @returns {void}
-   */
   const handleEditMessage = async (request, reply) => {
     const { roomId, eventId } = request.params
-    const { body } = request.body || {}
+    const { body } = request.body
     const userId = request.user?.userId
     const accessToken = request.user?.accessToken
 
     if (!userId) {
       reply.code(401).send({ error: 'Unauthorized: no user ID' })
-      return
-    }
-
-    if (!body) {
-      reply.code(400).send({ error: 'Bad request: no body provided' })
       return
     }
 
@@ -138,18 +140,27 @@ export function registerMessageRoutes(app) {
     }
   }
 
-  app.put('/api/rooms/:roomId/messages/:eventId', { preHandler: authenticate }, handleEditMessage)
-  app.put('/rooms/:roomId/messages/:eventId', { preHandler: authenticate }, handleEditMessage)
+  app.put('/api/rooms/:roomId/messages/:eventId', {
+    preHandler: authenticate,
+    schema: { body: editMessageBodySchema },
+    errorHandler: (error, request, reply) => {
+      if (error.validation) {
+        return reply.code(400).send({ error: 'Bad request: no body provided' })
+      }
+      throw error
+    }
+  }, handleEditMessage)
+  app.put('/rooms/:roomId/messages/:eventId', {
+    preHandler: authenticate,
+    schema: { body: editMessageBodySchema },
+    errorHandler: (error, request, reply) => {
+      if (error.validation) {
+        return reply.code(400).send({ error: 'Bad request: no body provided' })
+      }
+      throw error
+    }
+  }, handleEditMessage)
 
-  /**
-   * DELETE /api/rooms/:roomId/messages/:eventId
-   * Redacts a message in a Matrix room.
-   * Expects authentication via request.user.accessToken.
-   *
-   * @param {object} request - Fastify request object
-   * @param {object} reply - Fastify reply object
-   * @returns {void}
-   */
   const handleDeleteMessage = async (request, reply) => {
     const { roomId, eventId } = request.params
     const userId = request.user?.userId
@@ -177,29 +188,14 @@ export function registerMessageRoutes(app) {
   app.put('/api/rooms/:roomId/redact/:eventId', { preHandler: authenticate }, handleDeleteMessage)
   app.put('/rooms/:roomId/redact/:eventId', { preHandler: authenticate }, handleDeleteMessage)
 
-  /**
-   * POST /api/rooms/:roomId/messages/:eventId/reactions
-   * Reacts to a message in a Matrix room (m.reaction with m.relates_to).
-   * Expects authentication via request.user.accessToken.
-   * Body: { key } - The reaction key (e.g., "m.emote", "👍", ":thumbsup:")
-   *
-   * @param {object} request - Fastify request object
-   * @param {object} reply - Fastify reply object
-   * @returns {void}
-   */
   const handleReactToMessage = async (request, reply) => {
     const { roomId, eventId } = request.params
-    const { key } = request.body || {}
+    const { key } = request.body
     const userId = request.user?.userId
     const accessToken = request.user?.accessToken
 
     if (!userId) {
       reply.code(401).send({ error: 'Unauthorized: no user ID' })
-      return
-    }
-
-    if (!key) {
-      reply.code(400).send({ error: 'Bad request: no reaction key provided' })
       return
     }
 
@@ -216,6 +212,24 @@ export function registerMessageRoutes(app) {
     }
   }
 
-  app.post('/api/rooms/:roomId/messages/:eventId/reactions', { preHandler: authenticate }, handleReactToMessage)
-  app.post('/rooms/:roomId/messages/:eventId/reactions', { preHandler: authenticate }, handleReactToMessage)
+  app.post('/api/rooms/:roomId/messages/:eventId/reactions', {
+    preHandler: authenticate,
+    schema: { body: reactionBodySchema },
+    errorHandler: (error, request, reply) => {
+      if (error.validation) {
+        return reply.code(400).send({ error: 'Bad request: no reaction key provided' })
+      }
+      throw error
+    }
+  }, handleReactToMessage)
+  app.post('/rooms/:roomId/messages/:eventId/reactions', {
+    preHandler: authenticate,
+    schema: { body: reactionBodySchema },
+    errorHandler: (error, request, reply) => {
+      if (error.validation) {
+        return reply.code(400).send({ error: 'Bad request: no reaction key provided' })
+      }
+      throw error
+    }
+  }, handleReactToMessage)
 }
