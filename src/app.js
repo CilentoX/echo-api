@@ -32,6 +32,15 @@ const app = Fastify({
   routerOptions: { ignoreTrailingSlash: true },
 })
 
+// LiveKit envia webhooks com Content-Type: application/webhook+json (RFC 6839).
+// Preservamos o body RAW como string porque o WebhookReceiver valida o sha256
+// do corpo exato — qualquer re-serialização JSON invalidaria a assinatura.
+app.addContentTypeParser(
+  'application/webhook+json',
+  { parseAs: 'string' },
+  (req, body, done) => done(null, body)
+)
+
 // Suporte a upload multipart (imagens, avatares, áudio)
 await app.register(multipart, {
   limits: {
