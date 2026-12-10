@@ -21,3 +21,9 @@ webhook:
 
 logging:
   level: info
+
+# Limite global de participantes por sala para proteger recursos da Free Tier
+room:
+  max_participants: 20
+  # Esvazia salas vazias após 5 minutos para liberar memória
+  empty_timeout: 300
