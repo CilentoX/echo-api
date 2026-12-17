@@ -1,21 +1,18 @@
 import { AccessToken, WebhookReceiver } from 'livekit-server-sdk'
 import { authenticate } from '../plugins/auth.js'
 import { getMatrixClient } from '../lib/matrix/client.js'
+import { prisma } from '../db.js'
 
 /**
- * Estrutura em memória para estado de salas de voz e sinalização WebRTC.
- * channelVoiceState: Map<channelId, Map<userId, ParticipantData>>
- * signalQueues: Map<targetUserId, Array<{ fromUserId: string, channelId: string, signal: any, timestamp: number }>>
- * channelSseClients: Map<channelId, Map<userId, { reply, request, keepaliveInterval }>>
+ * SSE clients em memória (conexões por processo).
+ * Estado de voz e sinalização persistidos no PostgreSQL via Prisma.
  */
-const channelVoiceState = new Map()
-const signalQueues = new Map()
 const channelSseClients = new Map()
 const guildSseClients = new Map()
-// Map<channelId, guildId> — preenchido no join/heartbeat para uso pelo webhook LiveKit
+// Cache em memória para lookup rápido durante webhook (< 1ms)
 const channelGuild = new Map()
 
-const HEARTBEAT_TIMEOUT_MS = 10000 // 10s sem heartbeat remove o participante (heartbeat cliente a cada 2s)
+const HEARTBEAT_TIMEOUT_MS = 10000 // 10s sem heartbeat remove o participante
 
 function normalizeChannelId(id) {
   if (!id) return ''
@@ -78,117 +75,165 @@ function sendUserEvent(targetUserId, eventName, data) {
   return delivered
 }
 
-function pruneStaleParticipants(channelId) {
+/**
+ * Remove participantes inativos de um canal (Prisma).
+ */
+async function pruneStaleParticipants(channelId) {
   const normId = normalizeChannelId(channelId)
-  const channel = channelVoiceState.get(normId)
-  if (!channel) return
-  const now = Date.now()
-  let modified = false
-  let guildId = null
-  for (const [userId, participant] of channel.entries()) {
-    if (now - participant.lastHeartbeat > HEARTBEAT_TIMEOUT_MS) {
-      if (participant.guildId) guildId = participant.guildId
-      channel.delete(userId)
-      modified = true
-    }
-  }
-  if (channel.size === 0) {
-    channelVoiceState.delete(normId)
-  }
-  if (modified && guildId) {
-    broadcastGuildVoiceState(guildId)
+  if (!normId) return
+
+  const cutoff = new Date(Date.now() - HEARTBEAT_TIMEOUT_MS)
+  const stale = await prisma.voiceParticipantState.findMany({
+    where: {
+      channelId: normId,
+      lastHeartbeat: { lt: cutoff },
+    },
+  })
+
+  if (stale.length === 0) return
+
+  await prisma.voiceParticipantState.deleteMany({
+    where: {
+      channelId: normId,
+      lastHeartbeat: { lt: cutoff },
+    },
+  })
+
+  const guildId = stale[0]?.guildId
+  if (guildId) {
+    await broadcastGuildVoiceState(guildId)
   }
 }
 
-function pruneAllStaleParticipants() {
-  const now = Date.now()
+/**
+ * Remove participantes inativos de todos os canais (Prisma).
+ */
+async function pruneAllStaleParticipants() {
+  const cutoff = new Date(Date.now() - HEARTBEAT_TIMEOUT_MS)
+
+  const stale = await prisma.voiceParticipantState.findMany({
+    where: {
+      lastHeartbeat: { lt: cutoff },
+    },
+  })
+
+  if (stale.length === 0) return
+
   const affectedGuilds = new Set()
   const affectedChannels = new Set()
 
-  for (const [channelId, channel] of channelVoiceState.entries()) {
-    let lastPrunedUserId = null
-    for (const [userId, participant] of channel.entries()) {
-      if (now - participant.lastHeartbeat > HEARTBEAT_TIMEOUT_MS) {
-        if (participant.guildId) affectedGuilds.add(participant.guildId)
-        affectedChannels.add(channelId)
-        channel.delete(userId)
-        lastPrunedUserId = userId
-        broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
-      }
-    }
-    if (channel.size === 0) { void cleanupTempChannelIfEmpty(channelId, lastPrunedUserId) }
+  for (const p of stale) {
+    if (p.guildId) affectedGuilds.add(p.guildId)
+    affectedChannels.add(p.channelId)
   }
 
-  for (const chId of affectedChannels) {
-    const ch = channelVoiceState.get(chId)
-    const remaining = ch
-      ? Array.from(ch.values()).map((p) => ({
-          userId: p.userId,
-          username: p.username,
-          avatarUrl: p.avatarUrl,
-          isMuted: p.isMuted,
-          isDeafened: p.isDeafened,
-          isSpeaking: p.isSpeaking,
-          isScreenSharing: Boolean(p.isScreenSharing),
-          hasCamera: Boolean(p.hasCamera),
-        }))
-      : []
-    broadcastChannelEvent(chId, 'participants', remaining)
+  await prisma.voiceParticipantState.deleteMany({
+    where: {
+      lastHeartbeat: { lt: cutoff },
+    },
+  })
+
+  // Broadcast participant_left para cada canal afetado
+  for (const channelId of affectedChannels) {
+    const remaining = await getChannelParticipants(channelId)
+    broadcastChannelEvent(channelId, 'participants', remaining)
   }
 
-  for (const gId of affectedGuilds) {
-    broadcastGuildVoiceState(gId)
+  for (const guildId of affectedGuilds) {
+    await broadcastGuildVoiceState(guildId)
   }
 }
 
-// Limpeza periódica em segundo plano para canais inativos
-const backgroundPruner = setInterval(pruneAllStaleParticipants, 4000)
+/**
+ * Limpeza periódica em segundo plano (a cada 4s).
+ */
+const backgroundPruner = setInterval(() => {
+  pruneAllStaleParticipants().catch((err) => {
+    console.error('[voiceRoutes] Erro ao limpar participantes inativos:', err)
+  })
+}, 4000)
 if (typeof backgroundPruner.unref === 'function') {
   backgroundPruner.unref()
 }
 
 /**
- * Coleta snapshot de canais com participantes ativos para uma guilda.
+ * Coleta participantes ativos de um canal (Prisma).
  */
-function getGuildVoiceStateData(guildId) {
-  const normGuildId = guildId ? normalizeChannelId(guildId) : ''
-  const channels = {}
+async function getChannelParticipants(channelId) {
+  const normId = normalizeChannelId(channelId)
+  const participants = await prisma.voiceParticipantState.findMany({
+    where: { channelId: normId },
+    orderBy: { joinedAt: 'asc' },
+  })
 
-  for (const [chId, channel] of channelVoiceState.entries()) {
-    const participants = []
-    for (const p of channel.values()) {
-      if (!normGuildId || p.guildId === normGuildId || !p.guildId) {
-        const isUserMuted = Boolean(p.isMuted || p.isDeafened)
-        participants.push({
-          userId: p.userId,
-          username: p.username,
-          avatarUrl: p.avatarUrl,
-          isMuted: Boolean(p.isMuted),
-          isDeafened: Boolean(p.isDeafened),
-          isSpeaking: isUserMuted ? false : Boolean(p.isSpeaking),
-          isScreenSharing: Boolean(p.isScreenSharing),
-          hasCamera: Boolean(p.hasCamera),
-        })
-      }
+  return participants.map((p) => ({
+    userId: p.userId,
+    username: p.username,
+    avatarUrl: p.avatarUrl,
+    isMuted: Boolean(p.isMuted),
+    isDeafened: Boolean(p.isDeafened),
+    isSpeaking: (p.isMuted || p.isDeafened) ? false : Boolean(p.isSpeaking),
+    isScreenSharing: Boolean(p.isScreenSharing),
+    hasCamera: Boolean(p.hasCamera),
+  }))
+}
+
+/**
+ * Coleta snapshot de canais com participantes ativos para uma guilda (Prisma).
+ */
+async function getGuildVoiceStateData(guildId) {
+  const normGuildId = guildId ? normalizeChannelId(guildId) : ''
+
+  // Buscar todos os canais da guilda
+  const channels = await prisma.channelProfile.findMany({
+    where: { guildId: normGuildId },
+    select: { matrixRoomId: true },
+  })
+
+  const channelIds = channels.map((c) => c.matrixRoomId)
+
+  // Buscar participantes em todos esses canais
+  const participants = await prisma.voiceParticipantState.findMany({
+    where: {
+      channelId: { in: channelIds },
+    },
+    orderBy: { joinedAt: 'asc' },
+  })
+
+  // Agrupar por canal
+  const channelsData = {}
+  for (const p of participants) {
+    const isUserMuted = Boolean(p.isMuted || p.isDeafened)
+    const participantData = {
+      userId: p.userId,
+      username: p.username,
+      avatarUrl: p.avatarUrl,
+      isMuted: Boolean(p.isMuted),
+      isDeafened: Boolean(p.isDeafened),
+      isSpeaking: isUserMuted ? false : Boolean(p.isSpeaking),
+      isScreenSharing: Boolean(p.isScreenSharing),
+      hasCamera: Boolean(p.hasCamera),
     }
-    if (participants.length > 0) {
-      channels[chId] = participants
+
+    if (!channelsData[p.channelId]) {
+      channelsData[p.channelId] = []
     }
+    channelsData[p.channelId].push(participantData)
   }
 
-  return { guildId: normGuildId, channels }
+  return { guildId: normGuildId, channels: channelsData }
 }
 
 /**
  * Transmite o snapshot atualizado de voz da guilda para todos os ouvintes via SSE.
  */
-function broadcastGuildVoiceState(guildId) {
+async function broadcastGuildVoiceState(guildId) {
   if (!guildId) return
   const normGuildId = normalizeChannelId(guildId)
   const clients = guildSseClients.get(normGuildId)
   if (!clients || clients.size === 0) return
 
-  const data = getGuildVoiceStateData(normGuildId)
+  const data = await getGuildVoiceStateData(normGuildId)
   const payload = `event: voice_state\ndata: ${JSON.stringify(data)}\n\n`
 
   for (const [userId, client] of clients.entries()) {
@@ -200,46 +245,50 @@ function broadcastGuildVoiceState(guildId) {
   }
 }
 
-function removeUserFromAllChannels(userId) {
+/**
+ * Remove usuário de todos os canais (Prisma).
+ */
+async function removeUserFromAllChannels(userId) {
+  const participations = await prisma.voiceParticipantState.findMany({
+    where: { userId },
+  })
+
+  if (participations.length === 0) return
+
   const affectedGuilds = new Set()
-  for (const [channelId, channel] of channelVoiceState.entries()) {
-    if (channel.has(userId)) {
-      const p = channel.get(userId)
-      if (p?.guildId) affectedGuilds.add(p.guildId)
-      channel.delete(userId)
-      if (channel.size === 0) { void cleanupTempChannelIfEmpty(channelId, userId) } else {
-        const remaining = Array.from(channel.values()).map((p) => ({
-          userId: p.userId,
-          username: p.username,
-          avatarUrl: p.avatarUrl,
-          isMuted: p.isMuted,
-          isDeafened: p.isDeafened,
-          isSpeaking: p.isSpeaking,
-          isScreenSharing: Boolean(p.isScreenSharing),
-          hasCamera: Boolean(p.hasCamera),
-        }))
-        broadcastChannelEvent(channelId, 'participants', remaining)
-      }
-      broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
-    }
+  const affectedChannels = new Set()
+
+  for (const p of participations) {
+    if (p.guildId) affectedGuilds.add(p.guildId)
+    affectedChannels.add(p.channelId)
   }
-  for (const gId of affectedGuilds) {
-    broadcastGuildVoiceState(gId)
+
+  await prisma.voiceParticipantState.deleteMany({
+    where: { userId },
+  })
+
+  // Broadcast participant_left e participants atualizado
+  for (const channelId of affectedChannels) {
+    const remaining = await getChannelParticipants(channelId)
+    broadcastChannelEvent(channelId, 'participants', remaining)
+    broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
+  }
+
+  for (const guildId of affectedGuilds) {
+    await broadcastGuildVoiceState(guildId)
   }
 }
 
-
 /**
  * Limpa canais temporários (temp-voice-*) quando ficam vazios.
- * Remove do estado em memória e deleta a sala no Matrix homeserver.
  */
 async function cleanupTempChannelIfEmpty(channelId, lastUserId) {
   if (!channelId || !channelId.startsWith('temp-voice-')) return
-  const channel = channelVoiceState.get(channelId)
-  if (channel && channel.size > 0) return
 
-  // Canal temporário vazio: remove da memória e deleta no servidor
-  channelVoiceState.delete(channelId)
+  const remaining = await getChannelParticipants(channelId)
+  if (remaining.length > 0) return
+
+  // Canal temporário vazio: deleta no Matrix homeserver
   if (!lastUserId) return
   try {
     const matrixClient = getMatrixClient(lastUserId, undefined, undefined)
@@ -252,7 +301,7 @@ async function cleanupTempChannelIfEmpty(channelId, lastUserId) {
 export function registerVoiceRoutes(app) {
   /**
    * POST /api/channels/:channelId/voice/join
-   * Entra em uma sala de voz.
+   * Entra em uma sala de voz (Prisma).
    */
   app.post(
     '/api/channels/:channelId/voice/join',
@@ -267,47 +316,50 @@ export function registerVoiceRoutes(app) {
       }
 
       // Remove de outros canais anteriores
-      removeUserFromAllChannels(userId)
+      await removeUserFromAllChannels(userId)
 
       rememberChannelGuild(channelId, guildId)
 
-      if (!channelVoiceState.has(channelId)) {
-        channelVoiceState.set(channelId, new Map())
-      }
-
-      const channel = channelVoiceState.get(channelId)
-      channel.set(userId, {
-        userId,
-        username: username || userId.replace(/^@/, '').split(':')[0],
-        avatarUrl: avatarUrl || null,
-        guildId: guildId ? normalizeChannelId(guildId) : null,
-        isMuted: Boolean(isMuted),
-        isDeafened: Boolean(isDeafened),
-        isSpeaking: false,
-        isScreenSharing: Boolean(isScreenSharing),
-        hasCamera: Boolean(hasCamera),
-        lastHeartbeat: Date.now(),
+      // Upsert no Prisma
+      await prisma.voiceParticipantState.upsert({
+        where: {
+          channelId_userId: { channelId, userId },
+        },
+        update: {
+          username: username || userId.replace(/^@/, '').split(':')[0],
+          avatarUrl: avatarUrl || null,
+          guildId: guildId ? normalizeChannelId(guildId) : null,
+          isMuted: Boolean(isMuted),
+          isDeafened: Boolean(isDeafened),
+          isSpeaking: false,
+          isScreenSharing: Boolean(isScreenSharing),
+          hasCamera: Boolean(hasCamera),
+          lastHeartbeat: new Date(),
+        },
+        create: {
+          channelId,
+          userId,
+          username: username || userId.replace(/^@/, '').split(':')[0],
+          avatarUrl: avatarUrl || null,
+          guildId: guildId ? normalizeChannelId(guildId) : null,
+          isMuted: Boolean(isMuted),
+          isDeafened: Boolean(isDeafened),
+          isSpeaking: false,
+          isScreenSharing: Boolean(isScreenSharing),
+          hasCamera: Boolean(hasCamera),
+        },
       })
 
-      pruneStaleParticipants(channelId)
+      await pruneStaleParticipants(channelId)
 
-      const participants = Array.from(channel.values()).map((p) => ({
-        userId: p.userId,
-        username: p.username,
-        avatarUrl: p.avatarUrl,
-        isMuted: p.isMuted,
-        isDeafened: p.isDeafened,
-        isSpeaking: p.isSpeaking,
-        isScreenSharing: Boolean(p.isScreenSharing),
-        hasCamera: Boolean(p.hasCamera),
-      }))
+      const participants = await getChannelParticipants(channelId)
 
       // Difunde imediatamente a entrada do participante para todos os peers conectados no canal via SSE
       broadcastChannelEvent(channelId, 'participants', participants, userId)
 
       // Difunde o novo estado de voz para todos os ouvintes da guilda via SSE
       if (guildId) {
-        broadcastGuildVoiceState(guildId)
+        await broadcastGuildVoiceState(guildId)
       }
 
       return reply.code(200).send({ success: true, channelId, myUserId: userId, participants })
@@ -316,7 +368,7 @@ export function registerVoiceRoutes(app) {
 
   /**
    * POST /api/channels/:channelId/voice/heartbeat
-   * Atualiza keep-alive e status de fala/mudo do participante.
+   * Atualiza keep-alive e status de fala/mudo do participante (Prisma).
    */
   app.post(
     '/api/channels/:channelId/voice/heartbeat',
@@ -328,67 +380,66 @@ export function registerVoiceRoutes(app) {
 
       rememberChannelGuild(channelId, guildId)
 
-      pruneStaleParticipants(channelId)
+      await pruneStaleParticipants(channelId)
 
-      let channel = channelVoiceState.get(channelId)
-      if (!channel || !channel.has(userId)) {
-        if (!channel) {
-          channel = new Map()
-          channelVoiceState.set(channelId, channel)
-        }
-        channel.set(userId, {
-          userId,
-          username: username || userId.replace(/^@/, '').split(':')[0],
-          avatarUrl: avatarUrl || null,
-          guildId: guildId ? normalizeChannelId(guildId) : null,
-          isMuted: Boolean(isMuted),
-          isDeafened: Boolean(isDeafened),
-          isSpeaking: Boolean(isSpeaking),
-          isScreenSharing: Boolean(isScreenSharing),
-          hasCamera: Boolean(hasCamera),
-          lastHeartbeat: Date.now(),
+      const existing = await prisma.voiceParticipantState.findUnique({
+        where: { channelId_userId: { channelId, userId } },
+      })
+
+      if (!existing) {
+        // Criar novo registro se não existe
+        await prisma.voiceParticipantState.create({
+          data: {
+            channelId,
+            userId,
+            username: username || userId.replace(/^@/, '').split(':')[0],
+            avatarUrl: avatarUrl || null,
+            guildId: guildId ? normalizeChannelId(guildId) : null,
+            isMuted: Boolean(isMuted),
+            isDeafened: Boolean(isDeafened),
+            isSpeaking: Boolean(isSpeaking),
+            isScreenSharing: Boolean(isScreenSharing),
+            hasCamera: Boolean(hasCamera),
+          },
         })
       } else {
-        const participant = channel.get(userId)
-        participant.lastHeartbeat = Date.now()
-        const effectiveMuted = typeof isMuted === 'boolean' ? isMuted : participant.isMuted
-        const effectiveDeafened = typeof isDeafened === 'boolean' ? isDeafened : participant.isDeafened
-        const rawSpeaking = typeof isSpeaking === 'boolean' ? isSpeaking : participant.isSpeaking
+        const effectiveMuted = typeof isMuted === 'boolean' ? isMuted : existing.isMuted
+        const effectiveDeafened = typeof isDeafened === 'boolean' ? isDeafened : existing.isDeafened
+        const rawSpeaking = typeof isSpeaking === 'boolean' ? isSpeaking : existing.isSpeaking
         const effectiveSpeaking = (effectiveMuted || effectiveDeafened) ? false : rawSpeaking
 
         const stateChanged =
-          participant.isSpeaking !== effectiveSpeaking ||
-          participant.isMuted !== effectiveMuted ||
-          participant.isDeafened !== effectiveDeafened ||
-          (typeof isScreenSharing === 'boolean' && participant.isScreenSharing !== isScreenSharing) ||
-          (typeof hasCamera === 'boolean' && participant.hasCamera !== hasCamera)
+          existing.isSpeaking !== effectiveSpeaking ||
+          existing.isMuted !== effectiveMuted ||
+          existing.isDeafened !== effectiveDeafened ||
+          (typeof isScreenSharing === 'boolean' && existing.isScreenSharing !== isScreenSharing) ||
+          (typeof hasCamera === 'boolean' && existing.hasCamera !== hasCamera)
 
-        participant.isSpeaking = effectiveSpeaking
-        participant.isMuted = effectiveMuted
-        participant.isDeafened = effectiveDeafened
-        if (typeof isScreenSharing === 'boolean') participant.isScreenSharing = isScreenSharing
-        if (typeof hasCamera === 'boolean') participant.hasCamera = hasCamera
-        if (guildId && !participant.guildId) participant.guildId = normalizeChannelId(guildId)
-        if (username && participant.username === userId.replace(/^@/, '').split(':')[0]) participant.username = username
-        if (avatarUrl && !participant.avatarUrl) participant.avatarUrl = avatarUrl
+        await prisma.voiceParticipantState.update({
+          where: { channelId_userId: { channelId, userId } },
+          data: {
+            isSpeaking: effectiveSpeaking,
+            isMuted: effectiveMuted,
+            isDeafened: effectiveDeafened,
+            isScreenSharing: typeof isScreenSharing === 'boolean' ? isScreenSharing : existing.isScreenSharing,
+            hasCamera: typeof hasCamera === 'boolean' ? hasCamera : existing.hasCamera,
+            guildId: guildId && !existing.guildId ? normalizeChannelId(guildId) : existing.guildId,
+            username: username && existing.username === userId.replace(/^@/, '').split(':')[0] ? username : existing.username,
+            avatarUrl: avatarUrl && !existing.avatarUrl ? avatarUrl : existing.avatarUrl,
+            lastHeartbeat: new Date(),
+          },
+        })
 
-        if (stateChanged && participant.guildId) {
-          broadcastGuildVoiceState(participant.guildId)
+        if (stateChanged && existing.guildId) {
+          await broadcastGuildVoiceState(existing.guildId)
         }
       }
 
-      const participants = Array.from(channel.values()).map((p) => ({
-        userId: p.userId,
-        username: p.username,
-        avatarUrl: p.avatarUrl,
-        isMuted: Boolean(p.isMuted),
-        isDeafened: Boolean(p.isDeafened),
-        isSpeaking: (p.isMuted || p.isDeafened) ? false : Boolean(p.isSpeaking),
-        isScreenSharing: Boolean(p.isScreenSharing),
-        hasCamera: Boolean(p.hasCamera),
-      }))
+      const participants = await getChannelParticipants(channelId)
+      const curP = await prisma.voiceParticipantState.findUnique({
+        where: { channelId_userId: { channelId, userId } },
+      })
 
-      const curP = channel.get(userId)
       // Difunde atualizações de estado (mudo, fala, tela, câmera) em tempo real via SSE
       broadcastChannelEvent(channelId, 'participant_updated', {
         userId,
@@ -405,7 +456,7 @@ export function registerVoiceRoutes(app) {
 
   /**
    * POST /api/channels/:channelId/voice/leave
-   * Sai da sala de voz.
+   * Sai da sala de voz (Prisma).
    */
   app.post(
     '/api/channels/:channelId/voice/leave',
@@ -416,32 +467,30 @@ export function registerVoiceRoutes(app) {
       const userId = request.user.userId
 
       if (channelId && channelId !== 'current') {
-        const channel = channelVoiceState.get(channelId)
-        let targetGuildId = null
-        if (channel) {
-          const p = channel.get(userId)
-          if (p?.guildId) targetGuildId = p.guildId
-          channel.delete(userId)
-          if (channel.size === 0) { void cleanupTempChannelIfEmpty(channelId, userId) } else {
-            const remaining = Array.from(channel.values()).map((p) => ({
-              userId: p.userId,
-              username: p.username,
-              avatarUrl: p.avatarUrl,
-              isMuted: p.isMuted,
-              isDeafened: p.isDeafened,
-              isSpeaking: p.isSpeaking,
-              isScreenSharing: Boolean(p.isScreenSharing),
-              hasCamera: Boolean(p.hasCamera),
-            }))
+        const p = await prisma.voiceParticipantState.findUnique({
+          where: { channelId_userId: { channelId, userId } },
+        })
+
+        if (p) {
+          await prisma.voiceParticipantState.delete({
+            where: { channelId_userId: { channelId, userId } },
+          })
+
+          const remaining = await getChannelParticipants(channelId)
+          if (remaining.length === 0) {
+            await cleanupTempChannelIfEmpty(channelId, userId)
+          } else {
             broadcastChannelEvent(channelId, 'participants', remaining)
           }
         }
+
         broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
-        if (targetGuildId) {
-          broadcastGuildVoiceState(targetGuildId)
+
+        if (p?.guildId) {
+          await broadcastGuildVoiceState(p.guildId)
         }
       } else {
-        removeUserFromAllChannels(userId)
+        await removeUserFromAllChannels(userId)
       }
 
       return reply.code(200).send({ success: true })
@@ -457,14 +506,14 @@ export function registerVoiceRoutes(app) {
     { preHandler: authenticate },
     async (request, reply) => {
       const userId = request.user.userId
-      removeUserFromAllChannels(userId)
+      await removeUserFromAllChannels(userId)
       return reply.code(200).send({ success: true })
     }
   )
 
   /**
    * GET /api/guilds/:guildId/voice/state
-   * Retorna os participantes ativos de voz para todos os canais de uma guilda.
+   * Retorna os participantes ativos de voz para todos os canais de uma guilda (Prisma).
    */
   app.get(
     '/api/guilds/:guildId/voice/state',
@@ -472,8 +521,8 @@ export function registerVoiceRoutes(app) {
     async (request, reply) => {
       const rawGuildId = request.params.guildId
       const guildId = rawGuildId ? normalizeChannelId(rawGuildId) : ''
-      pruneAllStaleParticipants()
-      const data = getGuildVoiceStateData(guildId)
+      await pruneAllStaleParticipants()
+      const data = await getGuildVoiceStateData(guildId)
       return reply.code(200).send(data)
     }
   )
@@ -481,7 +530,6 @@ export function registerVoiceRoutes(app) {
   /**
    * GET /api/guilds/:guildId/voice/events
    * Stream Server-Sent Events (SSE) do estado de voz de uma guilda em tempo real.
-   * Elimina completamente a necessidade de polling periódico (1.5s).
    */
   app.get(
     '/api/guilds/:guildId/voice/events',
@@ -497,7 +545,7 @@ export function registerVoiceRoutes(app) {
       reply.raw.flushHeaders()
 
       // Envia snapshot inicial imediato
-      const initialData = getGuildVoiceStateData(guildId)
+      const initialData = await getGuildVoiceStateData(guildId)
       reply.raw.write(`event: voice_state\ndata: ${JSON.stringify(initialData)}\n\n`)
 
       if (!guildSseClients.has(guildId)) {
@@ -538,7 +586,7 @@ export function registerVoiceRoutes(app) {
   /**
    * POST /api/channels/:channelId/voice/signal
    * Envia uma mensagem de sinalização WebRTC (offer, answer, ICE candidate).
-   * Despacha instantaneamente via SSE (<20ms) e armazena em fila como fallback.
+   * Persiste no Prisma e despacha instantaneamente via SSE.
    */
   app.post(
     '/api/channels/:channelId/voice/signal',
@@ -552,28 +600,33 @@ export function registerVoiceRoutes(app) {
         return reply.code(400).send({ error: 'targetUserId e signal são obrigatórios' })
       }
 
+      // Persistir no Prisma
+      await prisma.voiceSignalQueue.create({
+        data: {
+          targetUserId,
+          fromUserId,
+          channelId,
+          signal,
+        },
+      })
+
+      // 1. Tenta envio instantâneo direto pelo stream push SSE (<20ms)
       const signalPayload = {
         fromUserId,
         channelId,
         signal,
         timestamp: Date.now(),
       }
-
-      // 1. Tenta envio instantâneo direto pelo stream push SSE (<20ms)
       const deliveredRealtime = sendUserEvent(targetUserId, 'signal', signalPayload)
 
-      // 2. Mantém na fila com limite defensivo como garantia/fallback
-      if (!signalQueues.has(targetUserId)) {
-        signalQueues.set(targetUserId, [])
-      }
-
-      const queue = signalQueues.get(targetUserId)
-      queue.push(signalPayload)
-
-      // Limita fila a 50 sinais para evitar vazamento
-      if (queue.length > 50) {
-        queue.splice(0, queue.length - 50)
-      }
+      // 2. Limpar sinais antigos (>45s)
+      const cutoff = new Date(Date.now() - 45000)
+      await prisma.voiceSignalQueue.deleteMany({
+        where: {
+          targetUserId,
+          timestamp: { lt: cutoff },
+        },
+      })
 
       return reply.code(200).send({ success: true, delivered: deliveredRealtime ? 'realtime' : 'queued' })
     }
@@ -590,26 +643,42 @@ export function registerVoiceRoutes(app) {
       const channelId = normalizeChannelId(request.params.channelId)
       const myUserId = request.user.userId
 
-      const now = Date.now()
-      const rawQueue = (signalQueues.get(myUserId) || []).filter((s) => now - s.timestamp < 45000)
-      // Filtra sinais para este canal ou gerais
-      const relevant = rawQueue.filter((s) => !channelId || s.channelId === channelId)
-      // Mantém os que não são para este canal
-      const remaining = rawQueue.filter((s) => channelId && s.channelId !== channelId)
+      const cutoff = new Date(Date.now() - 45000)
 
-      if (remaining.length > 0) {
-        signalQueues.set(myUserId, remaining)
-      } else {
-        signalQueues.delete(myUserId)
+      // Buscar sinais relevantes para este canal
+      const signals = await prisma.voiceSignalQueue.findMany({
+        where: {
+          targetUserId: myUserId,
+          timestamp: { gte: cutoff },
+          channelId: channelId || undefined,
+        },
+        orderBy: { timestamp: 'asc' },
+        take: 50,
+      })
+
+      // Deletar os sinais consumidos
+      if (signals.length > 0) {
+        await prisma.voiceSignalQueue.deleteMany({
+          where: {
+            id: { in: signals.map((s) => s.id) },
+          },
+        })
       }
 
-      return reply.code(200).send({ signals: relevant })
+      return reply.code(200).send({
+        signals: signals.map((s) => ({
+          fromUserId: s.fromUserId,
+          channelId: s.channelId,
+          signal: s.signal,
+          timestamp: s.timestamp.getTime(),
+        })),
+      })
     }
   )
 
   /**
    * GET /api/channels/:channelId/voice/events
-   * Stream de eventos Server-Sent Events (SSE) para sinalização e presença instantâneas (<20ms).
+   * Stream de eventos Server-Sent Events (SSE) para sinalização e presença instantâneas.
    */
   app.get(
     '/api/channels/:channelId/voice/events',
@@ -638,7 +707,7 @@ export function registerVoiceRoutes(app) {
         clearInterval(existing.keepaliveInterval)
       }
 
-      // Keepalive a cada 15 segundos para manter viva a conexão através de proxies/Cloudflare
+      // Keepalive a cada 15 segundos
       const keepaliveInterval = setInterval(() => {
         try {
           reply.raw.write(': ping\n\n')
@@ -650,16 +719,35 @@ export function registerVoiceRoutes(app) {
 
       clients.set(userId, { reply, request, keepaliveInterval })
 
-      // Se houver sinais pendentes na fila, despacha imediatamente
-      if (signalQueues.has(userId)) {
-        const queued = signalQueues.get(userId) || []
-        const relevant = queued.filter((s) => !channelId || s.channelId === channelId)
-        for (const item of relevant) {
-          try {
-            reply.raw.write(`event: signal\ndata: ${JSON.stringify(item)}\n\n`)
-          } catch {}
-        }
-        signalQueues.delete(userId)
+      // Se houver sinais pendentes no Prisma, despacha imediatamente
+      const cutoff = new Date(Date.now() - 45000)
+      const pending = await prisma.voiceSignalQueue.findMany({
+        where: {
+          targetUserId: userId,
+          timestamp: { gte: cutoff },
+          channelId: channelId || undefined,
+        },
+        orderBy: { timestamp: 'asc' },
+      })
+
+      for (const item of pending) {
+        try {
+          reply.raw.write(`event: signal\ndata: ${JSON.stringify({
+            fromUserId: item.fromUserId,
+            channelId: item.channelId,
+            signal: item.signal,
+            timestamp: item.timestamp.getTime(),
+          })}\n\n`)
+        } catch {}
+      }
+
+      // Deletar sinais despachados
+      if (pending.length > 0) {
+        await prisma.voiceSignalQueue.deleteMany({
+          where: {
+            id: { in: pending.map((s) => s.id) },
+          },
+        })
       }
 
       // Cleanup ao fechar o socket
@@ -709,17 +797,15 @@ export function registerVoiceRoutes(app) {
       }
 
       // Find source channel of the target user
-      let sourceChannelId = null
-      for (const [chId, participants] of channelVoiceState.entries()) {
-        if (participants.has(targetUserId)) {
-          sourceChannelId = chId
-          break
-        }
-      }
+      const sourceParticipation = await prisma.voiceParticipantState.findUnique({
+        where: { channelId_userId: { channelId: targetChannelId, userId: targetUserId } },
+      })
 
-      if (!sourceChannelId) {
+      if (!sourceParticipation) {
         return reply.code(404).send({ error: 'Usuário não está em nenhum canal de voz' })
       }
+
+      const sourceChannelId = sourceParticipation.channelId
 
       // Validate source channel belongs to same guild
       const sourceChannel = await guildProfileService.getChannelByRoomId(sourceChannelId)
@@ -731,40 +817,42 @@ export function registerVoiceRoutes(app) {
         return reply.code(200).send({ success: true, message: 'Usuário já está no canal de destino' })
       }
 
-      // Remove from source
-      const sourceParticipants = channelVoiceState.get(sourceChannelId)
-      if (sourceParticipants) {
-        sourceParticipants.delete(targetUserId)
-        broadcastChannelEvent(sourceChannelId, 'user-left', { userId: targetUserId })
-        if (sourceParticipants.size === 0) { void cleanupTempChannelIfEmpty(sourceChannelId, targetUserId) }
-      }
-
-      // Add to target
-      if (!channelVoiceState.has(targetChannelId)) {
-        channelVoiceState.set(targetChannelId, new Map())
-      }
-      const targetParticipants = channelVoiceState.get(targetChannelId)
-      // Preserve existing state or create minimal entry
-      const existingState = sourceParticipants?.get(targetUserId)
-      targetParticipants.set(targetUserId, {
-        userId: targetUserId,
-        username: existingState?.username || targetUserId.replace(/^@/, '').split(':')[0],
-        avatarUrl: existingState?.avatarUrl || null,
-        guildId: guildId ? normalizeChannelId(guildId) : null,
-        isMuted: existingState?.isMuted || false,
-        isDeafened: existingState?.isDeafened || false,
-        isSpeaking: false,
-        isScreenSharing: existingState?.isScreenSharing || false,
-        hasCamera: existingState?.hasCamera || false,
-        lastHeartbeat: Date.now(),
+      // Move: delete do source, criar no target
+      await prisma.voiceParticipantState.delete({
+        where: { channelId_userId: { channelId: sourceChannelId, userId: targetUserId } },
       })
+
+      await prisma.voiceParticipantState.create({
+        data: {
+          channelId: targetChannelId,
+          userId: targetUserId,
+          username: sourceParticipation.username || targetUserId.replace(/^@/, '').split(':')[0],
+          avatarUrl: sourceParticipation.avatarUrl || null,
+          guildId: guildId ? normalizeChannelId(guildId) : null,
+          isMuted: sourceParticipation.isMuted || false,
+          isDeafened: sourceParticipation.isDeafened || false,
+          isSpeaking: false,
+          isScreenSharing: sourceParticipation.isScreenSharing || false,
+          hasCamera: sourceParticipation.hasCamera || false,
+        },
+      })
+
+      const sourceRemaining = await getChannelParticipants(sourceChannelId)
+      const targetParticipants = await getChannelParticipants(targetChannelId)
+
+      broadcastChannelEvent(sourceChannelId, 'user-left', { userId: targetUserId })
+      if (sourceRemaining.length === 0) {
+        await cleanupTempChannelIfEmpty(sourceChannelId, targetUserId)
+      } else {
+        broadcastChannelEvent(sourceChannelId, 'participants', sourceRemaining)
+      }
 
       broadcastChannelEvent(targetChannelId, 'user-joined', {
         userId: targetUserId,
-        username: targetParticipants.get(targetUserId).username,
-        avatarUrl: targetParticipants.get(targetUserId).avatarUrl,
-        isMuted: targetParticipants.get(targetUserId).isMuted,
-        isDeafened: targetParticipants.get(targetUserId).isDeafened,
+        username: targetParticipants.find((p) => p.userId === targetUserId)?.username,
+        avatarUrl: targetParticipants.find((p) => p.userId === targetUserId)?.avatarUrl,
+        isMuted: targetParticipants.find((p) => p.userId === targetUserId)?.isMuted,
+        isDeafened: targetParticipants.find((p) => p.userId === targetUserId)?.isDeafened,
       })
 
       // Notify the moved user directly so their client switches channels
@@ -781,7 +869,6 @@ export function registerVoiceRoutes(app) {
    * POST /api/channels/:channelId/voice/token
    * Gera token JWT de acesso ao LiveKit SFU para o canal de voz/live.
    * Valida que o usuário é membro da guilda donas do canal.
-   * Retorna { enabled: false } quando LIVEKIT_URL/API_KEY/API_SECRET não estiverem configurados.
    */
   app.post(
     '/api/channels/:channelId/voice/token',
@@ -855,6 +942,7 @@ export function registerVoiceRoutes(app) {
   /**
    * POST /api/voice/livekit-webhook
    * Recebe eventos de presença do LiveKit Server para sincronizar a barra lateral das guildas.
+   * Atualiza estado no Prisma.
    */
   app.post('/api/voice/livekit-webhook', async (request, reply) => {
     const apiKey = process.env.LIVEKIT_API_KEY?.trim()
@@ -873,23 +961,48 @@ export function registerVoiceRoutes(app) {
 
       if (channelId && userId) {
         if (event.event === 'participant_joined') {
-          // Presença real é mantida via heartbeat do cliente; o webhook apenas
-          // força um broadcast para sincronizar a sidebar imediatamente.
+          // Upsert no Prisma com dados do participant
+          await prisma.voiceParticipantState.upsert({
+            where: { channelId_userId: { channelId, userId } },
+            update: {
+              username: event.participant?.name || userId.replace(/^@/, '').split(':')[0],
+              lastHeartbeat: new Date(),
+            },
+            create: {
+              channelId,
+              userId,
+              username: event.participant?.name || userId.replace(/^@/, '').split(':')[0],
+              guildId: channelGuild.get(channelId) || null,
+            },
+          })
+
           broadcastChannelEvent(channelId, 'livekit-participant-joined', { userId, channelId })
           const gId = channelGuild.get(channelId)
-          if (gId) broadcastGuildVoiceState(gId)
+          if (gId) await broadcastGuildVoiceState(gId)
         }
+
         if (event.event === 'participant_left') {
-          const ch = channelVoiceState.get(channelId)
-          if (ch && ch.has(userId)) {
-            const p = ch.get(userId)
-            ch.delete(userId)
-            if (ch.size === 0) void cleanupTempChannelIfEmpty(channelId, userId)
+          const p = await prisma.voiceParticipantState.findUnique({
+            where: { channelId_userId: { channelId, userId } },
+          })
+
+          if (p) {
+            await prisma.voiceParticipantState.delete({
+              where: { channelId_userId: { channelId, userId } },
+            })
+
+            const remaining = await getChannelParticipants(channelId)
+            if (remaining.length === 0) {
+              await cleanupTempChannelIfEmpty(channelId, userId)
+            }
+
             broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
-            if (p?.guildId) broadcastGuildVoiceState(p.guildId)
+
+            if (p.guildId) await broadcastGuildVoiceState(p.guildId)
           }
         }
       }
+
       return reply.code(200).send({ ok: true })
     } catch (err) {
       request.log.warn({ err }, '[LiveKit Webhook] Assinatura inválida ou payload malformado')
