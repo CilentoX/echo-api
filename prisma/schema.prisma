@@ -186,7 +186,8 @@ model VoiceParticipantState {
   id             String   @id @default(cuid())
   channelId      String   // Voice channel ID (normalized)
   guildId        String?  // Guild ID if in a guild channel
-  userId         String   // Participant user ID
+  userId         String   // Participant user ID (Matrix ID)
+  sessionId      String?  // Per-device/install session ID (null for legacy clients)
   username       String?  // Display name
   avatarUrl      String?
   isMuted        Boolean  @default(false)
@@ -198,8 +199,9 @@ model VoiceParticipantState {
   lastHeartbeat   DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
-  @@unique([channelId, userId])
+  @@unique([channelId, sessionId])
   @@index([channelId])
+  @@index([userId])
   @@index([guildId])
   @@index([lastHeartbeat])
 }

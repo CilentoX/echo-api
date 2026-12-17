@@ -23,6 +23,78 @@ function normalizeChannelId(id) {
   }
 }
 
+function normalizeSessionId(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  return trimmed.slice(0, 200)
+}
+
+/**
+ * Finds a participant row for a given device/session.
+ * - With sessionId: matches the exact session first, then adopts a legacy (null sessionId) row for the same user.
+ * - Without sessionId (legacy client): matches only legacy rows (sessionId null) for that user.
+ */
+async function findParticipantRow(channelId, userId, sessionId) {
+  if (sessionId) {
+    const bySession = await prisma.voiceParticipantState.findFirst({
+      where: { channelId, sessionId },
+    })
+    if (bySession) return bySession
+    return prisma.voiceParticipantState.findFirst({
+      where: { channelId, userId, sessionId: null },
+    })
+  }
+  return prisma.voiceParticipantState.findFirst({
+    where: { channelId, userId, sessionId: null },
+  })
+}
+
+/**
+ * Parses a LiveKit participant identity/metadata into the real userId and device sessionId.
+ * Identity format: `${userId}#${sessionId}`. Metadata may contain { userId, sessionId, avatarUrl, username }.
+ */
+function parseParticipantIdentity(identity, metadataRaw) {
+  let meta = {}
+  if (typeof metadataRaw === 'string' && metadataRaw) {
+    try {
+      const parsed = JSON.parse(metadataRaw)
+      if (parsed && typeof parsed === 'object') meta = parsed
+    } catch {}
+  }
+  const raw = typeof identity === 'string' ? identity : ''
+  let userId = typeof meta.userId === 'string' && meta.userId ? meta.userId : null
+  let sessionId = typeof meta.sessionId === 'string' && meta.sessionId ? meta.sessionId : null
+  if (!userId) {
+    const hashIdx = raw.indexOf('#')
+    if (hashIdx > 0) {
+      userId = raw.slice(0, hashIdx)
+      if (!sessionId) sessionId = raw.slice(hashIdx + 1) || null
+    } else {
+      userId = raw
+    }
+  }
+  return { userId, sessionId, meta }
+}
+
+async function resolveChannelGuildId(channelId) {
+  const normId = normalizeChannelId(channelId)
+  if (!normId) return null
+  const cached = channelGuild.get(normId)
+  if (cached) return cached
+  try {
+    const channel = await prisma.channelProfile.findUnique({
+      where: { matrixRoomId: normId },
+      select: { guildId: true },
+    })
+    if (channel?.guildId) {
+      channelGuild.set(normId, channel.guildId)
+      return channel.guildId
+    }
+  } catch {}
+  return null
+}
+
 /**
  * Transmite evento em tempo real via Server-Sent Events (SSE) para todos os clientes do canal.
  */
@@ -168,6 +240,7 @@ async function getChannelParticipants(channelId) {
 
   return participants.map((p) => ({
     userId: p.userId,
+    sessionId: p.sessionId ?? null,
     username: p.username,
     avatarUrl: p.avatarUrl,
     isMuted: Boolean(p.isMuted),
@@ -206,6 +279,7 @@ async function getGuildVoiceStateData(guildId) {
     const isUserMuted = Boolean(p.isMuted || p.isDeafened)
     const participantData = {
       userId: p.userId,
+      sessionId: p.sessionId ?? null,
       username: p.username,
       avatarUrl: p.avatarUrl,
       isMuted: Boolean(p.isMuted),
@@ -246,37 +320,57 @@ async function broadcastGuildVoiceState(guildId) {
 }
 
 /**
- * Remove usuário de todos os canais (Prisma).
+ * Remove participações de voz.
+ * - Com sessionId: remove apenas a sessão deste dispositivo (não afeta outros dispositivos da mesma conta).
+ * - Sem sessionId (cliente legado): mantém o comportamento antigo de remover todas as linhas do usuário.
+ * - excludeChannelId: preserva o canal atual (usado no join para sair apenas de canais anteriores da mesma sessão).
  */
-async function removeUserFromAllChannels(userId) {
-  const participations = await prisma.voiceParticipantState.findMany({
-    where: { userId },
-  })
+async function removeSessionsForUser(userId, sessionId = null, options = {}) {
+  const { excludeChannelId = null } = options
+  const where = { userId }
+  if (sessionId) where.sessionId = sessionId
+  if (excludeChannelId) where.channelId = { not: excludeChannelId }
 
+  const participations = await prisma.voiceParticipantState.findMany({ where })
   if (participations.length === 0) return
 
   const affectedGuilds = new Set()
   const affectedChannels = new Set()
-
+  const ids = []
   for (const p of participations) {
+    ids.push(p.id)
     if (p.guildId) affectedGuilds.add(p.guildId)
     affectedChannels.add(p.channelId)
   }
 
   await prisma.voiceParticipantState.deleteMany({
-    where: { userId },
+    where: { id: { in: ids } },
   })
 
   // Broadcast participant_left e participants atualizado
   for (const channelId of affectedChannels) {
     const remaining = await getChannelParticipants(channelId)
     broadcastChannelEvent(channelId, 'participants', remaining)
-    broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
+    broadcastChannelEvent(channelId, 'participant_left', {
+      userId,
+      channelId,
+      ...(sessionId ? { sessionId } : {}),
+    })
+    if (remaining.length === 0) {
+      await cleanupTempChannelIfEmpty(channelId, userId)
+    }
   }
 
   for (const guildId of affectedGuilds) {
     await broadcastGuildVoiceState(guildId)
   }
+}
+
+/**
+ * Remove usuário de todos os canais (comportamento legado / logout).
+ */
+async function removeUserFromAllChannels(userId) {
+  await removeSessionsForUser(userId, null)
 }
 
 /**
@@ -309,46 +403,56 @@ export function registerVoiceRoutes(app) {
     async (request, reply) => {
       const channelId = normalizeChannelId(request.params.channelId)
       const userId = request.user.userId
-      const { guildId, username, avatarUrl, isMuted, isDeafened, isScreenSharing, hasCamera } = request.body || {}
+      const { guildId, username, avatarUrl, isMuted, isDeafened, isScreenSharing, hasCamera, sessionId: rawSessionId } = request.body || {}
+      const sessionId = normalizeSessionId(rawSessionId)
 
       if (!channelId) {
         return reply.code(400).send({ error: 'channelId é obrigatório' })
       }
 
-      // Remove de outros canais anteriores
-      await removeUserFromAllChannels(userId)
+      // Sai apenas de canais anteriores da MESMA sessão/dispositivo — nunca remove outros dispositivos da mesma conta
+      await removeSessionsForUser(userId, sessionId, { excludeChannelId: channelId })
 
       rememberChannelGuild(channelId, guildId)
 
-      // Upsert no Prisma
-      await prisma.voiceParticipantState.upsert({
-        where: {
-          channelId_userId: { channelId, userId },
-        },
-        update: {
-          username: username || userId.replace(/^@/, '').split(':')[0],
-          avatarUrl: avatarUrl || null,
-          guildId: guildId ? normalizeChannelId(guildId) : null,
-          isMuted: Boolean(isMuted),
-          isDeafened: Boolean(isDeafened),
-          isSpeaking: false,
-          isScreenSharing: Boolean(isScreenSharing),
-          hasCamera: Boolean(hasCamera),
-          lastHeartbeat: new Date(),
-        },
-        create: {
-          channelId,
-          userId,
-          username: username || userId.replace(/^@/, '').split(':')[0],
-          avatarUrl: avatarUrl || null,
-          guildId: guildId ? normalizeChannelId(guildId) : null,
-          isMuted: Boolean(isMuted),
-          isDeafened: Boolean(isDeafened),
-          isSpeaking: false,
-          isScreenSharing: Boolean(isScreenSharing),
-          hasCamera: Boolean(hasCamera),
-        },
-      })
+      const displayName = username || userId.replace(/^@/, '').split(':')[0]
+      const existingRow = await findParticipantRow(channelId, userId, sessionId)
+      const normalizedGuildId = guildId ? normalizeChannelId(guildId) : null
+
+      if (existingRow) {
+        await prisma.voiceParticipantState.update({
+          where: { id: existingRow.id },
+          data: {
+            userId,
+            sessionId: sessionId ?? existingRow.sessionId ?? null,
+            username: displayName,
+            avatarUrl: avatarUrl || null,
+            guildId: normalizedGuildId ?? existingRow.guildId ?? null,
+            isMuted: Boolean(isMuted),
+            isDeafened: Boolean(isDeafened),
+            isSpeaking: false,
+            isScreenSharing: Boolean(isScreenSharing),
+            hasCamera: Boolean(hasCamera),
+            lastHeartbeat: new Date(),
+          },
+        })
+      } else {
+        await prisma.voiceParticipantState.create({
+          data: {
+            channelId,
+            userId,
+            sessionId,
+            username: displayName,
+            avatarUrl: avatarUrl || null,
+            guildId: normalizedGuildId,
+            isMuted: Boolean(isMuted),
+            isDeafened: Boolean(isDeafened),
+            isSpeaking: false,
+            isScreenSharing: Boolean(isScreenSharing),
+            hasCamera: Boolean(hasCamera),
+          },
+        })
+      }
 
       await pruneStaleParticipants(channelId)
 
@@ -358,11 +462,12 @@ export function registerVoiceRoutes(app) {
       broadcastChannelEvent(channelId, 'participants', participants, userId)
 
       // Difunde o novo estado de voz para todos os ouvintes da guilda via SSE
-      if (guildId) {
-        await broadcastGuildVoiceState(guildId)
+      const effectiveGuildId = normalizedGuildId || channelGuild.get(channelId) || null
+      if (effectiveGuildId) {
+        await broadcastGuildVoiceState(effectiveGuildId)
       }
 
-      return reply.code(200).send({ success: true, channelId, myUserId: userId, participants })
+      return reply.code(200).send({ success: true, channelId, myUserId: userId, sessionId, participants })
     }
   )
 
@@ -376,32 +481,36 @@ export function registerVoiceRoutes(app) {
     async (request, reply) => {
       const channelId = normalizeChannelId(request.params.channelId)
       const userId = request.user.userId
-      const { isSpeaking, isMuted, isDeafened, isScreenSharing, hasCamera, guildId, username, avatarUrl } = request.body || {}
+      const { isSpeaking, isMuted, isDeafened, isScreenSharing, hasCamera, guildId, username, avatarUrl, sessionId: rawSessionId } = request.body || {}
+      const sessionId = normalizeSessionId(rawSessionId)
 
       rememberChannelGuild(channelId, guildId)
 
       await pruneStaleParticipants(channelId)
 
-      const existing = await prisma.voiceParticipantState.findUnique({
-        where: { channelId_userId: { channelId, userId } },
-      })
+      const existing = await findParticipantRow(channelId, userId, sessionId)
+      const normalizedGuildId = guildId ? normalizeChannelId(guildId) : null
+      let curP = existing
+      let presenceChanged = false
 
       if (!existing) {
-        // Criar novo registro se não existe
-        await prisma.voiceParticipantState.create({
+        // Criar novo registro se não existe (ex.: heartbeat após perda de presença no servidor)
+        curP = await prisma.voiceParticipantState.create({
           data: {
             channelId,
             userId,
+            sessionId,
             username: username || userId.replace(/^@/, '').split(':')[0],
             avatarUrl: avatarUrl || null,
-            guildId: guildId ? normalizeChannelId(guildId) : null,
+            guildId: normalizedGuildId,
             isMuted: Boolean(isMuted),
             isDeafened: Boolean(isDeafened),
-            isSpeaking: Boolean(isSpeaking),
+            isSpeaking: Boolean(isSpeaking) && !isMuted && !isDeafened,
             isScreenSharing: Boolean(isScreenSharing),
             hasCamera: Boolean(hasCamera),
           },
         })
+        presenceChanged = true
       } else {
         const effectiveMuted = typeof isMuted === 'boolean' ? isMuted : existing.isMuted
         const effectiveDeafened = typeof isDeafened === 'boolean' ? isDeafened : existing.isDeafened
@@ -415,34 +524,47 @@ export function registerVoiceRoutes(app) {
           (typeof isScreenSharing === 'boolean' && existing.isScreenSharing !== isScreenSharing) ||
           (typeof hasCamera === 'boolean' && existing.hasCamera !== hasCamera)
 
-        await prisma.voiceParticipantState.update({
-          where: { channelId_userId: { channelId, userId } },
+        const adoptedSession = sessionId && !existing.sessionId
+        const effectiveGuildId = existing.guildId || normalizedGuildId
+
+        curP = await prisma.voiceParticipantState.update({
+          where: { id: existing.id },
           data: {
+            sessionId: sessionId ?? existing.sessionId ?? null,
             isSpeaking: effectiveSpeaking,
             isMuted: effectiveMuted,
             isDeafened: effectiveDeafened,
             isScreenSharing: typeof isScreenSharing === 'boolean' ? isScreenSharing : existing.isScreenSharing,
             hasCamera: typeof hasCamera === 'boolean' ? hasCamera : existing.hasCamera,
-            guildId: guildId && !existing.guildId ? normalizeChannelId(guildId) : existing.guildId,
+            guildId: effectiveGuildId,
             username: username && existing.username === userId.replace(/^@/, '').split(':')[0] ? username : existing.username,
             avatarUrl: avatarUrl && !existing.avatarUrl ? avatarUrl : existing.avatarUrl,
             lastHeartbeat: new Date(),
           },
         })
 
-        if (stateChanged && existing.guildId) {
-          await broadcastGuildVoiceState(existing.guildId)
+        if (stateChanged || adoptedSession) {
+          broadcastChannelEvent(channelId, 'participants', await getChannelParticipants(channelId), userId)
+          if (effectiveGuildId) {
+            await broadcastGuildVoiceState(effectiveGuildId)
+          }
         }
       }
 
       const participants = await getChannelParticipants(channelId)
-      const curP = await prisma.voiceParticipantState.findUnique({
-        where: { channelId_userId: { channelId, userId } },
-      })
+
+      if (presenceChanged) {
+        broadcastChannelEvent(channelId, 'participants', participants, userId)
+        const effectiveGuildId = normalizedGuildId || channelGuild.get(channelId) || null
+        if (effectiveGuildId) {
+          await broadcastGuildVoiceState(effectiveGuildId)
+        }
+      }
 
       // Difunde atualizações de estado (mudo, fala, tela, câmera) em tempo real via SSE
       broadcastChannelEvent(channelId, 'participant_updated', {
         userId,
+        sessionId: curP?.sessionId ?? sessionId,
         isSpeaking: (curP?.isMuted || curP?.isDeafened) ? false : (typeof isSpeaking === 'boolean' ? isSpeaking : curP?.isSpeaking),
         isMuted: curP ? curP.isMuted : (typeof isMuted === 'boolean' ? isMuted : undefined),
         isDeafened: curP ? curP.isDeafened : (typeof isDeafened === 'boolean' ? isDeafened : undefined),
@@ -450,7 +572,7 @@ export function registerVoiceRoutes(app) {
         hasCamera: curP ? curP.hasCamera : (typeof hasCamera === 'boolean' ? hasCamera : undefined),
       }, userId)
 
-      return reply.code(200).send({ channelId, myUserId: userId, participants })
+      return reply.code(200).send({ channelId, myUserId: userId, sessionId, participants })
     }
   )
 
@@ -465,16 +587,14 @@ export function registerVoiceRoutes(app) {
       const rawChannelId = request.params.channelId
       const channelId = rawChannelId ? normalizeChannelId(rawChannelId) : null
       const userId = request.user.userId
+      const { sessionId: rawSessionId } = request.body || {}
+      const sessionId = normalizeSessionId(rawSessionId)
 
       if (channelId && channelId !== 'current') {
-        const p = await prisma.voiceParticipantState.findUnique({
-          where: { channelId_userId: { channelId, userId } },
-        })
+        const p = await findParticipantRow(channelId, userId, sessionId)
 
         if (p) {
-          await prisma.voiceParticipantState.delete({
-            where: { channelId_userId: { channelId, userId } },
-          })
+          await prisma.voiceParticipantState.delete({ where: { id: p.id } })
 
           const remaining = await getChannelParticipants(channelId)
           if (remaining.length === 0) {
@@ -484,13 +604,18 @@ export function registerVoiceRoutes(app) {
           }
         }
 
-        broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
+        broadcastChannelEvent(channelId, 'participant_left', {
+          userId,
+          channelId,
+          ...(p?.sessionId ? { sessionId: p.sessionId } : {}),
+        })
 
         if (p?.guildId) {
           await broadcastGuildVoiceState(p.guildId)
         }
       } else {
-        await removeUserFromAllChannels(userId)
+        // Sai apenas da sessão deste dispositivo (legado sem sessionId remove tudo do usuário)
+        await removeSessionsForUser(userId, sessionId)
       }
 
       return reply.code(200).send({ success: true })
@@ -506,7 +631,9 @@ export function registerVoiceRoutes(app) {
     { preHandler: authenticate },
     async (request, reply) => {
       const userId = request.user.userId
-      await removeUserFromAllChannels(userId)
+      const { sessionId: rawSessionId } = request.body || {}
+      const sessionId = normalizeSessionId(rawSessionId)
+      await removeSessionsForUser(userId, sessionId)
       return reply.code(200).send({ success: true })
     }
   )
@@ -771,7 +898,8 @@ export function registerVoiceRoutes(app) {
    */
   app.post('/voice/channels/:channelId/move-user', { preHandler: authenticate }, async (request, reply) => {
     const targetChannelId = normalizeChannelId(request.params.channelId)
-    const { userId: targetUserId, guildId } = request.body || {}
+    const { userId: targetUserId, guildId, sessionId: rawSessionId } = request.body || {}
+    const sessionId = normalizeSessionId(rawSessionId)
     const requesterId = request.user.userId
 
     if (!targetChannelId || !targetUserId) {
@@ -779,7 +907,7 @@ export function registerVoiceRoutes(app) {
     }
 
     try {
-      const { default: guildProfileService } = await import('../services/guildProfileService.js')
+      const { guildProfileService } = await import('../services/guildProfileService.js')
       
       // Validate target channel exists and belongs to guild
       const targetChannel = await guildProfileService.getChannelByRoomId(targetChannelId)
@@ -796,9 +924,13 @@ export function registerVoiceRoutes(app) {
         return reply.code(403).send({ error: 'Permissão negada: MOVE_MEMBERS necessário' })
       }
 
-      // Find source channel of the target user
-      const sourceParticipation = await prisma.voiceParticipantState.findUnique({
-        where: { channelId_userId: { channelId: targetChannelId, userId: targetUserId } },
+      // Find the target user's active voice participation (optionally by session)
+      const sourceParticipation = await prisma.voiceParticipantState.findFirst({
+        where: {
+          userId: targetUserId,
+          ...(sessionId ? { sessionId } : {}),
+        },
+        orderBy: { lastHeartbeat: 'desc' },
       })
 
       if (!sourceParticipation) {
@@ -817,23 +949,19 @@ export function registerVoiceRoutes(app) {
         return reply.code(200).send({ success: true, message: 'Usuário já está no canal de destino' })
       }
 
-      // Move: delete do source, criar no target
-      await prisma.voiceParticipantState.delete({
-        where: { channelId_userId: { channelId: sourceChannelId, userId: targetUserId } },
-      })
+      // Move the existing participation row to the target channel (preserves sessionId)
+      const existingTargetRow = await findParticipantRow(targetChannelId, targetUserId, sourceParticipation.sessionId)
+      if (existingTargetRow) {
+        await prisma.voiceParticipantState.delete({ where: { id: existingTargetRow.id } })
+      }
 
-      await prisma.voiceParticipantState.create({
+      await prisma.voiceParticipantState.update({
+        where: { id: sourceParticipation.id },
         data: {
           channelId: targetChannelId,
-          userId: targetUserId,
-          username: sourceParticipation.username || targetUserId.replace(/^@/, '').split(':')[0],
-          avatarUrl: sourceParticipation.avatarUrl || null,
           guildId: guildId ? normalizeChannelId(guildId) : null,
-          isMuted: sourceParticipation.isMuted || false,
-          isDeafened: sourceParticipation.isDeafened || false,
           isSpeaking: false,
-          isScreenSharing: sourceParticipation.isScreenSharing || false,
-          hasCamera: sourceParticipation.hasCamera || false,
+          lastHeartbeat: new Date(),
         },
       })
 
@@ -876,25 +1004,54 @@ export function registerVoiceRoutes(app) {
     async (request, reply) => {
       const channelId = normalizeChannelId(request.params.channelId)
       const userId = request.user.userId
-      const { username, avatarUrl } = request.body || {}
+      const { username, avatarUrl, sessionId: rawSessionId, guildId: bodyGuildId } = request.body || {}
+      const sessionId = normalizeSessionId(rawSessionId)
 
       if (!channelId) {
         return reply.code(400).send({ error: 'channelId é obrigatório' })
       }
 
-      // Validate channel exists and user is member of the guild
+      // Validate channel access (guild membership, guild creator, DM friendship or temp channel in member guild)
       try {
-        const { default: guildProfileService } = await import('../services/guildProfileService.js')
+        const { guildProfileService, isSameUser } = await import('../services/guildProfileService.js')
         const channel = await guildProfileService.getChannelByRoomId(channelId)
-        
-        if (!channel) {
-          return reply.code(404).send({ error: 'Canal não encontrado' })
+        let allowed = false
+
+        if (channel) {
+          const guild = await guildProfileService.getByGuildId(channel.guildId)
+          const isOwner = Boolean(guild?.createdBy && isSameUser(guild.createdBy, userId))
+          const isMember = isOwner || Boolean(await guildProfileService.getMemberProfile(channel.guildId, userId))
+          if (!isMember) {
+            return reply.code(403).send({ error: 'Você não é membro desta guilda' })
+          }
+          allowed = true
+        } else {
+          // Temporary voice channel inside a guild
+          const normalizedGuildId = bodyGuildId ? normalizeChannelId(bodyGuildId) : ''
+          if (channelId.startsWith('temp-voice-') && normalizedGuildId) {
+            const guild = await guildProfileService.getByGuildId(normalizedGuildId)
+            const isOwner = Boolean(guild?.createdBy && isSameUser(guild.createdBy, userId))
+            const isMember = isOwner || Boolean(await guildProfileService.getMemberProfile(normalizedGuildId, userId))
+            if (isMember) {
+              rememberChannelGuild(channelId, normalizedGuildId)
+              allowed = true
+            }
+          }
+          // Direct-message call room: only accepted friends in that DM room
+          if (!allowed) {
+            const dm = await prisma.friendship.findFirst({
+              where: {
+                directRoomId: channelId,
+                status: 'accepted',
+                OR: [{ requesterId: userId }, { addresseeId: userId }],
+              },
+            })
+            if (dm) allowed = true
+          }
         }
 
-        // Check if user is member of the guild
-        const memberProfile = await guildProfileService.getMemberProfile(channel.guildId, userId)
-        if (!memberProfile) {
-          return reply.code(403).send({ error: 'Você não é membro desta guilda' })
+        if (!allowed) {
+          return reply.code(404).send({ error: 'Canal não encontrado' })
         }
       } catch (err) {
         request.log.error(err)
@@ -914,10 +1071,12 @@ export function registerVoiceRoutes(app) {
       }
 
       const displayName = username || userId.replace(/^@/, '').split(':')[0]
+      // Unique LiveKit identity per device/session so the same account can join from multiple devices
+      const livekitIdentity = sessionId ? `${userId}#${sessionId}` : userId
       const at = new AccessToken(apiKey, apiSecret, {
-        identity: userId,
+        identity: livekitIdentity,
         name: displayName,
-        metadata: JSON.stringify({ avatarUrl: avatarUrl || null }),
+        metadata: JSON.stringify({ avatarUrl: avatarUrl || null, userId, sessionId, username: displayName }),
         ttl: '6h',
       })
 
@@ -935,6 +1094,8 @@ export function registerVoiceRoutes(app) {
         serverUrl,
         token,
         roomName: channelId,
+        identity: livekitIdentity,
+        sessionId,
       })
     }
   )
@@ -957,48 +1118,71 @@ export function registerVoiceRoutes(app) {
       const event = await receiver.receive(rawBody, request.headers.authorization)
 
       const channelId = normalizeChannelId(event?.room?.name)
-      const userId = event?.participant?.identity
+      const { userId, sessionId, meta } = parseParticipantIdentity(
+        event?.participant?.identity,
+        event?.participant?.metadata,
+      )
 
       if (channelId && userId) {
-        if (event.event === 'participant_joined') {
-          // Upsert no Prisma com dados do participant
-          await prisma.voiceParticipantState.upsert({
-            where: { channelId_userId: { channelId, userId } },
-            update: {
-              username: event.participant?.name || userId.replace(/^@/, '').split(':')[0],
-              lastHeartbeat: new Date(),
-            },
-            create: {
-              channelId,
-              userId,
-              username: event.participant?.name || userId.replace(/^@/, '').split(':')[0],
-              guildId: channelGuild.get(channelId) || null,
-            },
-          })
+        const gId = await resolveChannelGuildId(channelId)
 
-          broadcastChannelEvent(channelId, 'livekit-participant-joined', { userId, channelId })
-          const gId = channelGuild.get(channelId)
+        if (event.event === 'participant_joined') {
+          const displayName = event.participant?.name || meta.username || userId.replace(/^@/, '').split(':')[0]
+          const existingRow = await findParticipantRow(channelId, userId, sessionId)
+
+          if (existingRow) {
+            await prisma.voiceParticipantState.update({
+              where: { id: existingRow.id },
+              data: {
+                userId,
+                sessionId: sessionId ?? existingRow.sessionId ?? null,
+                username: displayName,
+                avatarUrl: meta.avatarUrl ?? existingRow.avatarUrl ?? null,
+                guildId: existingRow.guildId || gId || null,
+                lastHeartbeat: new Date(),
+              },
+            })
+          } else {
+            await prisma.voiceParticipantState.create({
+              data: {
+                channelId,
+                userId,
+                sessionId,
+                username: displayName,
+                avatarUrl: meta.avatarUrl ?? null,
+                guildId: gId || null,
+              },
+            })
+          }
+
+          broadcastChannelEvent(channelId, 'livekit-participant-joined', { userId, channelId, sessionId })
           if (gId) await broadcastGuildVoiceState(gId)
         }
 
         if (event.event === 'participant_left') {
-          const p = await prisma.voiceParticipantState.findUnique({
-            where: { channelId_userId: { channelId, userId } },
-          })
+          const p = await findParticipantRow(channelId, userId, sessionId)
+          // Fallback: legacy identity without '#' and without metadata sessionId
+          const row = p || (sessionId === null ? await prisma.voiceParticipantState.findFirst({
+            where: { channelId, userId },
+            orderBy: { lastHeartbeat: 'desc' },
+          }) : null)
 
-          if (p) {
-            await prisma.voiceParticipantState.delete({
-              where: { channelId_userId: { channelId, userId } },
-            })
+          if (row) {
+            await prisma.voiceParticipantState.delete({ where: { id: row.id } })
 
             const remaining = await getChannelParticipants(channelId)
             if (remaining.length === 0) {
               await cleanupTempChannelIfEmpty(channelId, userId)
             }
 
-            broadcastChannelEvent(channelId, 'participant_left', { userId, channelId })
+            broadcastChannelEvent(channelId, 'participant_left', {
+              userId,
+              channelId,
+              ...(row.sessionId ? { sessionId: row.sessionId } : {}),
+            })
 
-            if (p.guildId) await broadcastGuildVoiceState(p.guildId)
+            const effectiveGuildId = row.guildId || gId
+            if (effectiveGuildId) await broadcastGuildVoiceState(effectiveGuildId)
           }
         }
       }
