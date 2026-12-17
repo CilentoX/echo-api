@@ -263,6 +263,33 @@ export const guildProfileService = {
   },
 
   /**
+   * Get a channel by its Matrix room ID (channelId).
+   * @param {string} channelId - The Matrix room ID
+   * @returns {Promise<Object|null>} The channel profile, or null if not found
+   */
+  async getChannelByRoomId(channelId) {
+    if (!channelId) return null
+    return await prisma.channelProfile.findUnique({
+      where: { matrixRoomId: channelId },
+    })
+  },
+
+  /**
+   * Get a member profile for a user in a guild.
+   * @param {string} guildId - The guild ID
+   * @param {string} userId - The user ID
+   * @returns {Promise<Object|null>} The member profile, or null if not found
+   */
+  async getMemberProfile(guildId, userId) {
+    if (!guildId || !userId) return null
+    return await prisma.guildMemberProfile.findUnique({
+      where: {
+        guildId_userId: { guildId, userId },
+      },
+    })
+  },
+
+  /**
    * Check if a user has permission to manage channels in a guild.
    * Allowed if user is the guild creator or has ADMINISTRATOR, MANAGE_GUILD, or MANAGE_CHANNELS role.
    * @param {string} guildId

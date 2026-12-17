@@ -180,3 +180,39 @@ model UserGuildPreference {
   @@unique([userId, guildId])
   @@index([userId])
 }
+
+/// Voice participant state — persists across restarts and enables horizontal scaling
+model VoiceParticipantState {
+  id             String   @id @default(cuid())
+  channelId      String   // Voice channel ID (normalized)
+  guildId        String?  // Guild ID if in a guild channel
+  userId         String   // Participant user ID
+  username       String?  // Display name
+  avatarUrl      String?
+  isMuted        Boolean  @default(false)
+  isDeafened      Boolean  @default(false)
+  isSpeaking      Boolean  @default(false)
+  isScreenSharing Boolean  @default(false)
+  hasCamera       Boolean  @default(false)
+  joinedAt       DateTime @default(now())
+  lastHeartbeat   DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([channelId, userId])
+  @@index([channelId])
+  @@index([guildId])
+  @@index([lastHeartbeat])
+}
+
+/// Voice signaling queue — persists signals for offline users
+model VoiceSignalQueue {
+  id         String   @id @default(cuid())
+  targetUserId String // Recipient of the signal
+  fromUserId   String // Sender
+  channelId    String  // Source channel
+  signal       Json    // Signal payload (e.g., SDP offer/answer, ICE candidate)
+  timestamp    DateTime @default(now())
+
+  @@index([targetUserId, timestamp])
+  @@index([channelId])
+}
